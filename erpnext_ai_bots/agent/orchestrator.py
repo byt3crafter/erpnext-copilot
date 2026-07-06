@@ -77,10 +77,10 @@ class Orchestrator:
             "timestamp": frappe.utils.now_datetime().isoformat(),
         })
 
-        # 3. Route to the right provider
+        # 3. Route to the right provider (FIX 1: Added missing 'elif')
         if self.provider == "OpenAI":
             self._openai_standard_loop()
-        if self.provider == "OpenAI (ChatGPT OAuth)":
+        elif self.provider == "OpenAI (ChatGPT OAuth)":
             self._openai_loop()
         else:
             self._anthropic_loop()
@@ -88,203 +88,222 @@ class Orchestrator:
         # 4. Persist
         self._save_messages()
 
-    #openAI standard Loop
+    # openAI standard Loop (FIX 5: Reset indentation to 4 standard spaces)
     def _openai_standard_loop(self):
-            """Core agent loop using standard OpenAI API or OAuth tokens.
-            
-            Fully compatible with gpt-4o-mini.
-            """
-            try:
-                import openai
-            except ImportError:
-                self.stream_bridge.send_error(
-                    "OpenAI SDK not installed. Run: pip install openai"
-                )
-                return
+        """Core agent loop using standard OpenAI API or OAuth tokens.
+        
+        Fully compatible with gpt-4o-mini.
+        """
+        try:
+            import openai
+        except ImportError:
+            self.stream_bridge.send_error(
+                "OpenAI SDK not installed. Run: pip install openai"
+            )
+            return
 
-            # Fetch authorization credential (API Key or OAuth access token)
-            api_key = self.settings.get_password("api_key") if self.settings.api_key else None
-            if not api_key:
-                self.stream_bridge.send_error(
-                    "No API credential configured. Set it up in your settings."
-                )
-                return
+        # Fetch authorization credential (API Key or OAuth access token)
+        api_key = self.settings.get_password("api_key") if self.settings.api_key else None
+        if not api_key:
+            self.stream_bridge.send_error(
+                "No API credential configured. Set it up in your settings."
+            )
+            return
 
-            # Initialize standard client
-            client = openai.OpenAI(api_key=api_key)
-            max_iterations = self.settings.max_tool_calls_per_turn or 15
-            model_name = self.settings.model_name or "gpt-4o-mini"
+        # Initialize standard client
+        client = openai.OpenAI(api_key=api_key)
+        max_iterations = self.settings.max_tool_calls_per_turn or 15
+        model_name = self.settings.model_name or "gpt-4o-mini"
 
-            # Fix the 400 bad request error by wrapping the schemas dynamically
-            raw_schemas = self.tool_registry.get_openai_schemas() or []
-            formatted_openai_tools = []
-            for schema in raw_schemas:
-                if isinstance(schema, dict) and "function" in schema:
-                    formatted_openai_tools.append(schema)
-                else:
-                    formatted_openai_tools.append({
-                        "type": "function",
-                        "function": {
-                            "name": schema.get("name"),
-                            "description": schema.get("description", ""),
-                            "parameters": schema.get("parameters", {"type": "object", "properties": {}})
-                        }
-                    })
-
-            for _ in range(max_iterations):
-                # Builds standard user/assistant/tool history chain
-                api_messages = self._prepare_messages_for_openai_api()
-                
-                system_prompt = get_system_prompt(self.user, self.company)
-                messages_payload = [{"role": "system", "content": system_prompt}] + api_messages
-
-                try:
-                    stream = client.chat.completions.create(
-                        model=model_name,
-                        messages=messages_payload,
-                        tools=formatted_openai_tools if formatted_openai_tools else None,
-                        stream=True,
-                        stream_options={"include_usage": True}
-                    )
-
-                    full_text = ""
-                    tool_calls_map = {}
-                    final_usage = {"input_tokens": 0, "output_tokens": 0}
-                    finish_reason = None
-
-                    for chunk in stream:
-                        if not chunk.choices:
-                            if hasattr(chunk, "usage") and chunk.usage:
-                                final_usage = {
-                                    "input_tokens": chunk.usage.prompt_tokens,
-                                    "output_tokens": chunk.usage.completion_tokens
-                                }
-                            continue
-
-                        choice = chunk.choices[0]
-                        delta = choice.delta
-                        
-                        if choice.finish_reason:
-                            finish_reason = choice.finish_reason
-
-                        if getattr(delta, "content", None):
-                            text_chunk = delta.content
-                            full_text += text_chunk
-                            self.stream_bridge._publish(
-                                "ai_chunk",
-                                {"session_id": self.session_id, "text": text_chunk},
-                            )
-
-                        if getattr(delta, "tool_calls", None):
-                            for tc_delta in delta.tool_calls:
-                                idx = tc_delta.index
-                                if idx not in tool_calls_map:
-                                    tool_calls_map[idx] = {
-                                        "id": tc_delta.id,
-                                        "type": "function",
-                                        "function": {"name": "", "arguments": ""}
-                                    }
-                                if tc_delta.function.name:
-                                    tool_calls_map[idx]["function"]["name"] = tc_delta.function.name
-                                if tc_delta.function.arguments:
-                                    tool_calls_map[idx]["function"]["arguments"] += tc_delta.function.arguments
-
-                    tool_calls_list = list(tool_calls_map.values())
-
-                    self.token_tracker.record(
-                        input_tokens=final_usage["input_tokens"],
-                        output_tokens=final_usage["output_tokens"],
-                        model=model_name,
-                    )
-
-                    assistant_message = {
-                        "role": "assistant",
-                        "content": full_text if full_text else None,
-                        "timestamp": frappe.utils.now_datetime().isoformat(),
-                        "usage": final_usage,
-                    }
-                    if tool_calls_list:
-                        assistant_message["tool_calls"] = tool_calls_list
-
-                    self.messages.append(assistant_message)
-
-                    if finish_reason != "tool_calls" and not tool_calls_list:
-                        self.stream_bridge.send_done()
-                        break
-
-                    # Process calls and return matching array items containing role: "tool"
-                    tool_results = self._process_standard_openai_tool_calls(tool_calls_list)
-                    self.messages.extend(tool_results)
-
-                except Exception as e:
-                    frappe.log_error(title="OpenAI Standard Loop Error", message=frappe.get_traceback())
-                    self.stream_bridge.send_error(f"Execution Error: {str(e)}")
-                    return
+        # Fix the 400 bad request error by wrapping the schemas dynamically
+        raw_schemas = self.tool_registry.get_openai_schemas() or []
+        formatted_openai_tools = []
+        for schema in raw_schemas:
+            if isinstance(schema, dict) and "function" in schema:
+                formatted_openai_tools.append(schema)
             else:
-                self.stream_bridge.send_error(
-                    "Maximum tool call limit reached. Please simplify your request."
+                formatted_openai_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": schema.get("name"),
+                        "description": schema.get("description", ""),
+                        "parameters": schema.get("parameters", {"type": "object", "properties": {}})
+                    }
+                })
+
+        for _ in range(max_iterations):
+            # Builds standard user/assistant/tool history chain
+            api_messages = self._prepare_messages_for_openai_api()
+            
+            system_prompt = get_system_prompt(self.user, self.company)
+            messages_payload = [{"role": "system", "content": system_prompt}] + api_messages
+
+            try:
+                stream = client.chat.completions.create(
+                    model=model_name,
+                    messages=messages_payload,
+                    tools=formatted_openai_tools if formatted_openai_tools else None,
+                    stream=True,
+                    stream_options={"include_usage": True}
                 )
 
-    def _prepare_messages_for_openai_api(self) -> list:
-            """Build the conversation history list for the standard OpenAI Chat API
-            from the stored conversation history (last 20 turns).
+                full_text = ""
+                tool_calls_map = {}
+                final_usage = {"input_tokens": 0, "output_tokens": 0}
+                finish_reason = None
 
-            Maintains the exact structured relationship required by OpenAI:
-            - user: text
-            - assistant: text and/or tool_calls
-            - tool: tool execution outputs matching the tool_call_id
-            """
-            api_messages = []
-            
-            # Grab last 20 elements to respect context constraints
-            for msg in self.messages[-20:]:
-                role = msg["role"]
-                
-                # 1. Handle Tool Response Messages
-                if role == "tool":
-                    api_messages.append({
-                        "role": "tool",
-                        "tool_call_id": msg.get("tool_call_id"),
-                        "name": msg.get("name"),
-                        "content": msg.get("content", "")
-                    })
-                    continue
+                for chunk in stream:
+                    if not chunk.choices:
+                        if hasattr(chunk, "usage") and chunk.usage:
+                            final_usage = {
+                                "input_tokens": chunk.usage.prompt_tokens,
+                                "output_tokens": chunk.usage.completion_tokens
+                            }
+                        continue
 
-                # 2. Handle Assistant Messages (which might contain tool calls)
-                if role == "assistant":
-                    assistant_payload = {
-                        "role": "assistant",
-                        "content": msg.get("content") or None  # OpenAI allows None content if tool_calls exist
-                    }
-                    if "tool_calls" in msg:
-                        assistant_payload["tool_calls"] = msg["tool_calls"]
-                        
-                    api_messages.append(assistant_payload)
-                    continue
-
-                # 3. Handle User Messages (with basic cleanup for legacy or mixed types)
-                if role == "user":
-                    content = msg.get("content", "")
+                    choice = chunk.choices[0]
+                    delta = choice.delta
                     
-                    # Handle dictionary formats safely
-                    if isinstance(content, dict):
-                        content = content.get("text", str(content))
-                        
-                    # Extract plain text elements if it's passed as a list of blocks
-                    elif isinstance(content, list):
-                        text_parts = []
-                        for block in content:
-                            if isinstance(block, dict):
-                                if block.get("type") == "text":
-                                    text_parts.append(block.get("text", ""))
-                            else:
-                                text_parts.append(str(block))
-                        content = "\n".join(filter(None, text_parts))
+                    if choice.finish_reason:
+                        finish_reason = choice.finish_reason
 
-                    if content:
-                        api_messages.append({"role": "user", "content": content})
+                    if getattr(delta, "content", None):
+                        text_chunk = delta.content
+                        full_text += text_chunk
+                        self.stream_bridge._publish(
+                            "ai_chunk",
+                            {"session_id": self.session_id, "text": text_chunk},
+                        )
 
-            return api_messages
+                    if getattr(delta, "tool_calls", None):
+                        for tc_delta in delta.tool_calls:
+                            idx = tc_delta.index
+                            if idx not in tool_calls_map:
+                                tool_calls_map[idx] = {
+                                    "id": tc_delta.id,
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""}
+                                }
+                            if tc_delta.function.name:
+                                tool_calls_map[idx]["function"]["name"] = tc_delta.function.name
+                            if tc_delta.function.arguments:
+                                tool_calls_map[idx]["function"]["arguments"] += tc_delta.function.arguments
+
+                tool_calls_list = list(tool_calls_map.values())
+
+                self.token_tracker.record(
+                    input_tokens=final_usage["input_tokens"],
+                    output_tokens=final_usage["output_tokens"],
+                    model=model_name,
+                )
+
+                assistant_message = {
+                    "role": "assistant",
+                    "content": full_text if full_text else None,
+                    "timestamp": frappe.utils.now_datetime().isoformat(),
+                    "usage": final_usage,
+                }
+                if tool_calls_list:
+                    assistant_message["tool_calls"] = tool_calls_list
+
+                self.messages.append(assistant_message)
+
+                # FIX 4: Break early if there are no tool calls, regardless of finish_reason
+                if not tool_calls_list or finish_reason != "tool_calls":
+                    self.stream_bridge.send_done()
+                    break
+
+                # Process calls and return matching array items containing role: "tool"
+                tool_results = self._process_standard_openai_tool_calls(tool_calls_list)
+                self.messages.extend(tool_results)
+
+            except Exception as e:
+                frappe.log_error(title="OpenAI Standard Loop Error", message=frappe.get_traceback())
+                self.stream_bridge.send_error(f"Execution Error: {str(e)}")
+                return
+        else:
+            self.stream_bridge.send_error(
+                "Maximum tool call limit reached. Please simplify your request."
+            )
+
+    # FIX 5: Corrected indentation for _prepare_messages_for_openai_api
+    def _prepare_messages_for_openai_api(self) -> list:
+        """Build the conversation history list for the standard OpenAI Chat API
+        from the stored conversation history (last 20 turns).
+
+        Maintains the exact structured relationship required by OpenAI:
+        - user: text
+        - assistant: text and/or tool_calls
+        - tool: tool execution outputs matching the tool_call_id
+        """
+        api_messages = []
+        raw_history = self.messages[-20:]
+
+        # FIX 2: Prevent orphaned 'tool' or 'assistant' messages containing responses 
+        # to tool calls that got sliced off. Find the first valid starting point.
+        start_idx = 0
+        for i, msg in enumerate(raw_history):
+            # If it's a tool execution result, it *must* have its parent assistant turn preceding it
+            if msg.get("role") == "tool":
+                continue
+            # If it's an assistant turn containing tool calls but no previous user prompt context, skip
+            if msg.get("role") == "assistant" and "tool_calls" in msg:
+                continue
+            
+            # Found a valid conversation checkpoint boundary
+            start_idx = i
+            break
+
+        cleaned_history = raw_history[start_idx:]
+        
+        for msg in cleaned_history:
+            role = msg["role"]
+            
+            # 1. Handle Tool Response Messages
+            if role == "tool":
+                api_messages.append({
+                    "role": "tool",
+                    "tool_call_id": msg.get("tool_call_id"),
+                    "name": msg.get("name"),
+                    "content": msg.get("content", "")
+                })
+                continue
+
+            # 2. Handle Assistant Messages (which might contain tool calls)
+            if role == "assistant":
+                assistant_payload = {
+                    "role": "assistant",
+                    "content": msg.get("content") or None  # OpenAI allows None content if tool_calls exist
+                }
+                if "tool_calls" in msg:
+                    assistant_payload["tool_calls"] = msg["tool_calls"]
+                    
+                api_messages.append(assistant_payload)
+                continue
+
+            # 3. Handle User Messages (with basic cleanup for legacy or mixed types)
+            if role == "user":
+                content = msg.get("content", "")
+                
+                # Handle dictionary formats safely
+                if isinstance(content, dict):
+                    content = content.get("text", str(content))
+                    
+                # Extract plain text elements if it's passed as a list of blocks
+                elif isinstance(content, list):
+                    text_parts = []
+                    for block in content:
+                        if isinstance(block, dict):
+                            if block.get("type") == "text":
+                                text_parts.append(block.get("text", ""))
+                        else:
+                            text_parts.append(str(block))
+                    content = "\n".join(filter(None, text_parts))
+
+                if content:
+                    api_messages.append({"role": "user", "content": content})
+
+        return api_messages
 
     def _process_standard_openai_tool_calls(self, tool_calls_list: list) -> list:
         """Execute standard OpenAI function calls and return 'tool' role messages."""
@@ -299,9 +318,8 @@ class Orchestrator:
             tool_call_id = tc["id"]
             function_name = tc["function"]["name"]
             
-            # Convert OpenAI-safe name (underscores) back to dotted name
-            # e.g. core_get_list -> core.get_list
-            tool_name = function_name.replace("_", ".", 1)
+            # FIX 3: Replaced raw string replacement with registry utility method
+            tool_name = self.tool_registry.get_tool_by_openai_name(function_name)
             start_time = time.time()
 
             try:
@@ -621,9 +639,9 @@ class Orchestrator:
 
             self.turn_tool_calls += 1
             openai_name = fc["name"]
-            # Convert OpenAI-safe name (underscores) back to dotted name
-            # e.g. core_get_list -> core.get_list
-            tool_name = openai_name.replace("_", ".", 1)
+            
+            # FIX 3: Replaced raw string replacement with registry utility method
+            tool_name = self.tool_registry.get_tool_by_openai_name(openai_name)
             call_id = fc["call_id"]
             start_time = time.time()
 
